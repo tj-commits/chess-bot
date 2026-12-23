@@ -21,14 +21,13 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: puzzles.csv
-          key: puzzles-v2
+          key: puzzles-v3
       - run: python bot.py
         env:
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
-          # scheduled runs are public, button runs are private for testing
-          PRIVACY: ${{ github.event_name == 'schedule' && 'public' || 'private' }}
+          PRIVACY: public
       - name: Remember which puzzle was used
         run: |
           git config user.name "chess-bot"
