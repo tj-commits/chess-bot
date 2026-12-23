@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Chess edit creator</title>
+<style>
+  body{margin:0;background:#e9e6dc;color:#222b1f;font:15px system-ui,sans-serif;display:flex;flex-wrap:wrap;gap:28px;padding:24px;justify-content:center}
+  .panel{width:340px;display:flex;flex-direction:column;gap:12px}
+  h1{font-size:22px;margin:0}
+  label{display:flex;flex-direction:column;gap:4px;font-weight:600}
+  input,select,textarea,button{font:inherit;padding:8px;border:1px solid #8a9180;border-radius:4px;background:#fff;color:#222b1f}
+  textarea{resize:vertical}
+  button{cursor:pointer;background:#4d6b3c;color:#fff;border:0;font-weight:600}
+  button:disabled{opacity:.4;cursor:default}
+  .row{display:flex;gap:8px}.row>*{flex:1}
+  canvas{width:min(540px,90vw);aspect-ratio:1/1;background:#333333;align-self:flex-start}
+  #msg{min-height:3em;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<div class="panel">
+  <h1>Chess edit creator</h1>
+  <label>FEN<textarea id="fen" rows="2" placeholder="Paste the starting position"></textarea></label>
+  <label>PGN (three moves, e.g. 1. Re8+ Nf8 2. Nh6+)<textarea id="pgn" rows="2">1. Re8+ Nf8 2. Nh6+</textarea></label>
+  <label>Icon on first move<select id="i0"></select></label>
+  <label>Icon on reply<select id="i1"></select></label>
+  <label>Icon on last move<select id="i2"></select></label>
+  <label style="flex-direction:row"><input type="checkbox" id="flip"> Black at the bottom</label>
+  <div class="row">
+    <button id="preview" disabled>Preview</button>
+    <button id="record" disabled>Record video</button>
+    <button id="stop" disabled>Stop</button>
+  </div>
+  <label>Scrub<input type="range" id="scrub" min="0" max="360" value="0"></label>
+  <div id="msg">Loading your files…</div>
+</div>
+<canvas id="c" width="1080" height="1080"></canvas>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const ctx = $('c').getContext('2d');
+const SQ = 130, LEFT = 20, TOP = 20, ICON = 60, FPS = 30, RING_FROM = 18, RING_TO = 58;
+const f = (sec, fr) => sec * FPS + fr;           // After Effects timecode to frames
+
+// start and end of each move, icon fade-in start, icon fade-out start (null = stays)
+const TIMING = [
+  { s: 0,       e: f(1,18), in: 0,       out: f(1,21), ease: p => 1 - (1-p)**3 },
+  { s: f(1,14), e: f(2,10), in: f(1,14), out: f(2,27), ease: p => p < .5 ? 4*p**3 : 1 - (-2*p+2)**3/2 },
+  { s: f(5,0),  e: f(5,20), in: f(5,0),  out: null,    ease: p => p**3 }
+];
+const FADE = 6;
+const PULL_BACK = f(2,18);   // camera finishes move two and starts its cubic out
+const BEAT_START = f(5,18), BEAT_LENGTH = f(6,9) - f(5,18);   // one ring pulse per beat
+
+let images = {}, icons = [], audioCtx, audio, scene, raf, source, recorder;
+const say = t => $('msg').textContent = t;
+
+const loadImage = path => new Promise((ok, no) => {
+  const img = new Image();
+  img.onload = () => ok(img);
+  img.onerror = () => no(new Error('Could not load ' + path));
+  img.src = encodeURI(path);
+});
+
+const ICON_FILES = ['1 brilliant.png', '2 great.png', '3 best.png', '4 excellent.png', '5 good.png',
+  '6 book.png', '7inaccuracy.png', '8 mistake.png', '9miss.png', '10 blunder.png', '11forced.png'];
+
+async function init() {
+  if (location.protocol === 'file:')
+    return say('Don’t double-click this file. Start the local server in this folder, then open it from localhost.');
+  try {
+    const names = { p:'pawn', n:'knight', b:'bishop', r:'rook', q:'queen', k:'king' };
+    for (const [c, dir] of [['w','white'], ['b','black']]) {
+      for (const [t, name] of Object.entries(names)) {
+        const file = c === 'b' && t === 'q' ? 'bq' : name;
+        images[c + t] = await loadImage(`pieces/${dir}/${file}.png`);
+      }
+    }
+    icons = await Promise.all(ICON_FILES.map(n => loadImage('icons/' + n)));
+    ['i0','i1','i2'].forEach((id, n) => {
+      $(id).replaceChildren(...ICON_FILES.map((x, i) => new Option(x.replace(/^\d+\s*|\.png$/g, ''), i)));
+      $(id).value = [1, 2, 0][n];
+    });
+    const res = await fetch('audio1.mp3');
+    if (!res.ok) throw new Error('Could not load audio1.mp3');
+    audioCtx = new AudioContext();
+    audio = await audioCtx.decodeAudioData(await res.arrayBuffer());
+    $('scrub').max = totalFrames();
+    restore();
+    update();
+  } catch (err) { say(err.message); }
+}
+
+function iconColor(img) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 64;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(img, 0, 0, 64, 64);
+  const d = x.getImageData(0, 0, 64, 64).data, seen = {};
+  for (let i = 0; i < d.length; i += 4) {
+    const [r, g, b, a] = d.slice(i, i + 4);
+    if (a < 250 || Math.min(r, g, b) > 215 || Math.max(r, g, b) < 60) continue;   // skip edges, white, shadow
+    const key = [r >> 4, g >> 4, b >> 4].join();
+    const v = seen[key] || (seen[key] = [0, 0, 0, 0]);
+    v[0] += r; v[1] += g; v[2] += b; v[3]++;
+  }
+  const top = Object.values(seen).sort((a, b) => b[3] - a[3])[0] || [128, 128, 128, 1];
+  return `rgb(${top.slice(0, 3).map(v => Math.round(v / top[3]))})`;
+}
+const colors = new Map();
+
+function iconAlpha(t, frame) {
+  const fadeIn = Math.min(Math.max((frame - t.in) / FADE, 0), 1);
+  return t.out === null ? fadeIn : fadeIn * Math.min(Math.max(1 - (frame - t.out) / FADE, 0), 1);
+}
+
+const totalFrames = () => Math.max(Math.ceil((audio ? audio.duration : 0) * FPS), f(6,0));
+
+function build() {
+  let fen = $('fen').value.trim().replace(/^\[FEN\s+"|"\]$/g, '');
+  if (!fen) throw new Error('Paste a FEN.');
+  const parts = fen.split(/\s+/);
+  const defaults = ['', 'w', '-', '-', '0', '1'];
+  while (parts.length < 6) parts.push(defaults[parts.length]);
+  const game = new Chess();
+  const check = game.validate_fen(parts.join(' '));
+  if (!check.valid) throw new Error('Bad FEN: ' + check.error);
+  game.load(parts.join(' '));
+
+  const sans = $('pgn').value
+    .replace(/\[[^\]]*\]|\{[^}]*\}/g, ' ')
+    .replace(/\d+\.(\.\.)?|1-0|0-1|1\/2-1\/2|\*|[!?]/g, ' ')
+    .trim().split(/\s+/).filter(Boolean);
+  if (sans.length !== 3) throw new Error(`The PGN needs exactly three moves, found ${sans.length}.`);
+
+  const pieces = [];
+  game.SQUARES.forEach(sq => {
+    const p = game.get(sq);
+    if (p) pieces.push({ img: p.color + p.type, start: sq, sq, moves: [], dies: Infinity });
+  });
+  const at = sq => pieces.find(p => p.sq === sq && p.dies === Infinity);
+  const slide = (from, to, t) => {
+    const p = at(from);
+    p.moves.push({ from, to, t });
+    p.sq = to;
+    return p;
+  };
+  const marks = sans.map((san, n) => {
+    const m = game.move(san, { sloppy: true });
+    if (!m) throw new Error(`“${san}” is not legal in this position. Check the FEN and whose turn it is.`);
+    const t = TIMING[n], rank = m.from[1];
+    if (m.captured) {
+      const victim = m.flags.includes('e') ? m.to[0] + rank : m.to;
+      at(victim).dies = t.e;
+    }
+    const mover = slide(m.from, m.to, t);
+    if (m.promotion) mover.promo = { img: m.color + m.promotion, t: t.e };
+    if (m.flags.includes('k')) slide('h' + rank, 'f' + rank, t);
+    if (m.flags.includes('q')) slide('a' + rank, 'd' + rank, t);
+    return { sq: m.to, t };
+  });
+  return { pieces, marks };
+}
+
+function xy(sq) {
+  let col = sq.charCodeAt(0) - 97, row = 8 - Number(sq[1]);
+  if ($('flip').checked) { col = 7 - col; row = 7 - row; }
+  return [LEFT + col * SQ, TOP + row * SQ];
+}
+
+const WIDE = { x: 540, y: 540, z: 1, r: 0 };
+
+// camera shot with the square dead centre, even at the edge of the board
+function shot(sq, z, r) {
+  const [x, y] = xy(sq);
+  return { x: x + SQ / 2, y: y + SQ / 2, z, r };
+}
+
+// like After Effects wiggle: smooth random movement, the same on every playback
+const WIGGLES_PER_SECOND = 8, WIGGLE_PEAK = 55;
+function noise(x, seed) {
+  const rand = i => { const v = Math.sin(i * 127.1 + seed * 311.7) * 43758.5453; return (v - Math.floor(v)) * 2 - 1; };
+  const i = Math.floor(x), k = x - i;
+  return rand(i) + (rand(i + 1) - rand(i)) * k * k * (3 - 2 * k);
+}
+function wiggle(frame) {
+  const ramp = (a, b) => (frame - a) / (b - a);
+  const fifth = BEAT_START + 4 * BEAT_LENGTH;
+  let amp = 0;
+  if (frame >= f(2,6) && frame < f(2,27)) amp = ramp(f(2,6), f(2,27));
+  else if (frame >= f(2,27) && frame < f(3,25)) amp = 1 - ramp(f(2,27), f(3,25));
+  else if (frame >= f(4,20) && frame < f(5,20)) amp = ramp(f(4,20), f(5,20));   // build up to the drop
+  else if (frame >= fifth - 21 && frame < fifth) amp = ramp(fifth - 21, fifth);
+  else if (frame >= fifth && frame < fifth + 28) amp = 1 - ramp(fifth, fifth + 28);
+  amp *= WIGGLE_PEAK;
+  const t = frame / FPS * WIGGLES_PER_SECOND;
+  return { x: amp * noise(t, 1), y: amp * noise(t, 2) };
+}
+
+// last move: zoom in with the piece, then swap between out and in on every beat
+function lastShot(frame, before) {
+  const blend = (a, b, k) => Object.fromEntries(Object.keys(a).map(key => [key, a[key] + (b[key] - a[key]) * k]));
+  const close = shot(scene.marks[2].sq, 2.2, 0);
+  const back = { ...close, z: 1.85 };   // small step out on the beat
+  const move = TIMING[2], out = p => 1 - (1 - p) ** 3;
+  const firstBeat = BEAT_START + BEAT_LENGTH;
+  if (frame < move.s) return before;
+  if (frame < move.e) return blend(before, close, move.ease((frame - move.s) / (move.e - move.s)));
+  if (frame < firstBeat) return blend(close, back, out((frame - move.e) / (firstBeat - move.e)));
+  const since = frame - firstBeat, zoomingIn = Math.floor(since / BEAT_LENGTH) % 2 === 0;
+  const k = out((since % BEAT_LENGTH) / BEAT_LENGTH);
+  return zoomingIn ? blend(back, close, k) : blend(close, back, k);
+}
+
+function camera(frame) {
+  const moves = [
+    { s: TIMING[0].s, e: TIMING[0].e, ease: TIMING[0].ease, to: shot(scene.marks[0].sq, 2.2, 10) },
+    { s: TIMING[1].s, e: PULL_BACK,   ease: TIMING[1].ease, to: shot(scene.marks[1].sq, 1.8, -5) },
+    { s: PULL_BACK,   e: f(4,6),      ease: TIMING[0].ease, to: WIDE }
+  ];
+  // each move blends on from wherever the camera already is, so overlaps stay smooth
+  return moves.reduce((cam, m) => {
+    const k = m.ease(Math.min(Math.max((frame - m.s) / (m.e - m.s), 0), 1));
+    const mix = key => cam[key] + (m.to[key] - cam[key]) * k;
+    return { x: mix('x'), y: mix('y'), z: mix('z'), r: mix('r') };
+  }, WIDE);
+}
+
+function draw(frame) {
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#333333';
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillRect(0, 0, 1080, 1080);
+  if (scene) {
+    const cam = lastShot(frame, camera(frame)), shake = wiggle(frame);
+    ctx.translate(540 + shake.x, 540 + shake.y);
+    ctx.scale(cam.z, cam.z);
+    ctx.rotate(cam.r * Math.PI / 180);
+    ctx.translate(-cam.x, -cam.y);
+  }
+  for (let r = 0; r < 8; r++) for (let c = 0; c < 8; c++) {
+    ctx.fillStyle = (r + c) % 2 ? '#a8a9a8' : '#D8D9D8';
+    ctx.fillRect(LEFT + c * SQ, TOP + r * SQ, SQ, SQ);
+  }
+  if (!scene) return;
+
+  scene.marks.forEach(({ sq, t }, n) => {
+    const icon = icons[$('i' + n).value];
+    if (!colors.has(icon)) colors.set(icon, iconColor(icon));
+    ctx.globalAlpha = 0.6 * iconAlpha(t, frame);
+    ctx.fillStyle = colors.get(icon);
+    ctx.fillRect(...xy(sq), SQ, SQ);
+  });
+  ctx.globalAlpha = 1;
+
+  const moving = [];
+  for (const p of scene.pieces) {
+    if (frame >= p.dies) continue;
+    let [x, y] = xy(p.start), active = false;
+    for (const m of p.moves) {
+      if (frame < m.t.s) break;
+      const k = Math.min((frame - m.t.s) / (m.t.e - m.t.s), 1);
+      const a = xy(m.from), b = xy(m.to), q = m.t.ease(k);
+      x = a[0] + (b[0] - a[0]) * q;
+      y = a[1] + (b[1] - a[1]) * q;
+      active = k < 1;
+    }
+    const img = images[p.promo && frame >= p.promo.t ? p.promo.img : p.img];
+    const paint = () => ctx.drawImage(img, x, y, SQ, SQ);
+    active ? moving.push(paint) : paint();
+  }
+  moving.forEach(paint => paint());
+
+  scene.marks.forEach(({ sq, t }, n) => {
+    const alpha = iconAlpha(t, frame);
+    if (!alpha) return;
+    const [x, y] = xy(sq);
+    const cx = Math.min(x + SQ - 4, 1080 - ICON / 2), cy = y + 16;
+    ctx.globalAlpha = alpha;
+    // thin ring under the icon; on the last move it pulses with the beat
+    const icon = icons[$('i' + n).value];
+    let radius = null;
+    if (t.out !== null) {
+      const k = Math.min(Math.max((frame - t.in) / (t.out + FADE - t.in), 0), 1);
+      radius = RING_FROM + (RING_TO - RING_FROM) * k;
+    } else if (frame >= BEAT_START) {
+      const k = ((frame - BEAT_START) % BEAT_LENGTH) / BEAT_LENGTH;
+      radius = RING_FROM + (RING_TO - RING_FROM) * (1 - (1 - k) ** 3);
+    }
+    if (radius !== null) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.strokeStyle = colors.get(icon);
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    ctx.drawImage(icons[$('i' + n).value], cx - ICON / 2, cy - ICON / 2, ICON, ICON);
+    ctx.globalAlpha = 1;
+  });
+
+  if (frame >= PULL_BACK && frame < f(5,0)) {
+    ctx.globalAlpha = Math.min((frame - PULL_BACK) / 15, 1);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.font = '900 96px Montserrat, "Arial Black", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 16;
+    ctx.strokeStyle = '#000';
+    ctx.fillStyle = '#fff';
+    ctx.strokeText('WAIT FOR IT...', 540, 540);
+    ctx.fillText('WAIT FOR IT...', 540, 540);
+    ctx.globalAlpha = 1;
+  }
+}
+
+// remember the inputs between refreshes
+const SAVED = ['fen', 'pgn', 'i0', 'i1', 'i2', 'flip'];
+function save() {
+  const data = {};
+  SAVED.forEach(id => data[id] = id === 'flip' ? $(id).checked : $(id).value);
+  try { localStorage.setItem('chessEdit', JSON.stringify(data)); } catch {}
+}
+function restore() {
+  try {
+    const data = JSON.parse(localStorage.getItem('chessEdit')) || {};
+    SAVED.forEach(id => {
+      if (data[id] === undefined) return;
+      if (id === 'flip') $(id).checked = data[id];
+      else $(id).value = data[id];
+    });
+  } catch {}
+}
+
+function update() {
+  if (!audio) return;
+  try {
+    scene = build();
+    $('preview').disabled = $('record').disabled = false;
+    say(`Ready. Audio is ${audio.duration.toFixed(1)} s.`);
+  } catch (err) {
+    scene = null;
+    $('preview').disabled = $('record').disabled = true;
+    say(err.message);
+  }
+  draw(Number($('scrub').value));
+}
+['fen','pgn','i0','i1','i2','flip'].forEach(id => $(id).oninput = () => { save(); stop(); update(); });
+$('scrub').oninput = () => { stop(); draw(Number($('scrub').value)); };
+
+function stop() {
+  cancelAnimationFrame(raf);
+  if (source) { source.onended = null; try { source.stop(); } catch {} source = null; }
+  if (recorder && recorder.state !== 'inactive') recorder.stop();
+  $('stop').disabled = true;
+}
+$('stop').onclick = () => { if (recorder) recorder.cancelled = true; stop(); };
+
+async function play(record) {
+  stop();
+  scene = build();
+  await audioCtx.resume();
+  source = audioCtx.createBufferSource();
+  source.buffer = audio;
+  source.connect(audioCtx.destination);
+  recorder = null;
+
+  if (record) {
+    const out = audioCtx.createMediaStreamDestination();
+    source.connect(out);
+    const stream = $('c').captureStream(FPS);
+    stream.addTrack(out.stream.getAudioTracks()[0]);
+    const type = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm']
+      .find(t => MediaRecorder.isTypeSupported(t));
+    const rec = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 12e6 });
+    const chunks = [];
+    rec.ondataavailable = e => chunks.push(e.data);
+    rec.onstop = () => {
+      if (rec.cancelled) return say('Recording cancelled.');
+      const ext = type.includes('mp4') ? 'mp4' : 'webm';
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(new Blob(chunks, { type }));
+      link.download = 'chess-edit.' + ext;
+      link.click();
+      say(`Saved chess-edit.${ext} to your downloads.`);
+    };
+    recorder = rec;
+  }
+
+  draw(0);
+  const total = totalFrames();
+  const t0 = audioCtx.currentTime + 0.02;
+  if (recorder) recorder.start();
+  source.start(t0);
+  $('stop').disabled = false;
+  say(record ? 'Recording. Keep this tab visible until it finishes.' : 'Playing…');
+
+  const tick = () => {
+    const frame = Math.max(0, Math.floor((audioCtx.currentTime - t0) * FPS));
+    draw(Math.min(frame, total));
+    $('scrub').value = frame;
+    if (frame < total) raf = requestAnimationFrame(tick);
+    else { stop(); if (!record) say('Preview finished.'); }
+  };
+  raf = requestAnimationFrame(tick);
+}
+$('preview').onclick = () => play(false);
+$('record').onclick = () => play(true);
+draw(0);
+init();
+</script>
+</body>
+</html>
