@@ -1,4 +1,4 @@
-"""Pick a sacrefice puzzle, render the edit with chess-edit-creator.html, upload it to YouTube."""
+"""Pick a sacrifice puzzle, render the edit with chess-edit-creator.html, upload it to YouTube."""
 import base64, csv, functools, io, os, random, subprocess, threading, urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
@@ -39,52 +39,25 @@ TITLES = [
 ]
 
 
-def _recapture_swing(board_after_move: chess.Board, sac_square: int) -> int:
-    """
-    Estimate net material swing from the sacrificer's perspective after recaptures
-    on `sac_square` (SEE-style). Negative means a net material loss (sacrifice).
-    """
-    sac_piece = board_after_move.piece_at(sac_square)
-    if not sac_piece:
+def see(pos: chess.Board, sq: int) -> int:
+    """Best material the side to move can win by capturing on sq (0 if not worth it)."""
+    caps = [m for m in pos.legal_moves if m.to_square == sq]
+    if not caps:
         return 0
-
-    def see(pos: chess.Board, sq: int) -> int:
-        attackers = []
-        for m in pos.legal_moves:
-            if m.to_square == sq:
-                p = pos.piece_at(m.from_square)
-                if p:
-                    attackers.append((VALUE[p.piece_type], m))
-        if not attackers:
-            return 0
-        attackers.sort(key=lambda x: x[0])
-        _, best_cap = attackers[0]
-        captured = pos.piece_at(best_cap.to_square)
-        gain = VALUE[captured.piece_type] if captured else 0
-        nxt = pos.copy(stack=False)
-        nxt.push(best_cap)
-        return max(0, gain - see(nxt, sq))
-
-    opp_caps = [m for m in board_after_move.legal_moves if m.to_square == sac_square]
-    if not opp_caps:
-        return 0
-
-    opp_caps.sort(key=lambda m: VALUE[board_after_move.piece_at(m.from_square).piece_type])
-    first_cap = opp_caps[0]
-    taken_by_opp = VALUE[board_after_move.piece_at(first_cap.from_square).piece_type]
-
-    nxt = board_after_move.copy(stack=False)
-    nxt.push(first_cap)
-    return see(nxt, sac_square) - taken_by_opp
+    cap = min(caps, key=lambda m: VALUE[pos.piece_type_at(m.from_square)])
+    gain = VALUE[pos.piece_type_at(sq)]
+    nxt = pos.copy(stack=False)
+    nxt.push(cap)
+    return max(0, gain - see(nxt, sq))
 
 
 def classify_reply(board_before_reply: chess.Board) -> str:
     """Return 'forced' if there is only 1 legal reply, otherwise 'not_forced'."""
-    return "forced" if sum(1 for _ in board_before_reply.legal_moves) == 1 else "not_forced"
+    return "forced" if board_before_reply.legal_moves.count() == 1 else "not_forced"
 
 
 def parse(fen, moves):
-    """Find a true sacrifice (negative net exchange after recapture chain) with two lead-in moves.
+    """Find a true sacrifice with two lead-in moves.
     Return (start_fen, san_moves, black_is_attacking, reply_status), or None if none found."""
     ucis = moves.split()
     board = chess.Board(fen)
@@ -99,26 +72,25 @@ def parse(fen, moves):
 
         reply = chess.Move.from_uci(ucis[i + 1])
 
-        if i >= 3 and i % 2 == 1 and mover_piece:
-            direct_gain = VALUE[target_piece.piece_type] if target_piece else 0
-            opp_can_take = any(m.to_square == move.to_square for m in board.legal_moves)
-            puzzle_captures = reply.to_square == move.to_square
+        if i >= 3 and i % 2 == 1 and mover_piece.piece_type not in (chess.PAWN, chess.KING):
+            given = VALUE[mover_piece.piece_type]
+            taken = VALUE[target_piece.piece_type] if target_piece else 0
 
-            if opp_can_take or puzzle_captures:
-                swing = _recapture_swing(board, move.to_square)
-                net_material = direct_gain + swing
+            # must take less than it gives up, and the opponent must capture it
+            if taken < given and reply.to_square == move.to_square:
+                after_reply = board.copy(stack=False)
+                after_reply.push(reply)
+                net_material = taken - given + see(after_reply, move.to_square)
 
-                if net_material <= -2 and VALUE[mover_piece.piece_type] >= 3:
-                    reply_status = classify_reply(board)
-                    start_idx = max(0, i - 2)
-                    start_board = chess.Board(history[start_idx])
+                if net_material <= -2:
+                    start_board = chess.Board(history[i - 2])
                     start_fen, black = start_board.fen(), start_board.turn == chess.BLACK
                     sans = []
-                    for u in ucis[start_idx:i + 1]:
+                    for u in ucis[i - 2:i + 1]:
                         m = chess.Move.from_uci(u)
                         sans.append(start_board.san(m))
                         start_board.push(m)
-                    return start_fen, sans, black, reply_status
+                    return start_fen, sans, black, classify_reply(board)
 
     return None
 
@@ -230,7 +202,7 @@ def upload(puzzle_id, sans, reply_status):
         "snippet": {"title": title,
                     "description": description,
                     "categoryId": "20"},
-        "status": {"privacyStatus": os.environ.get("PRIVACY", "private"), "selfDeclaredMadeForKids": False},
+        "status": {"privacyStatus": os.environ.get("PRIVACY", "public"), "selfDeclaredMadeForKids": False},
     }
     result = build("youtube", "v3", credentials=credentials).videos().insert(
         part="snippet,status", body=body, media_body=MediaFileUpload(VIDEO, resumable=True)).execute()
