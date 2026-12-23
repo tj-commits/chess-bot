@@ -193,32 +193,28 @@ def render(fen, sans, black):
 
 def build_description(puzzle_id, sans, reply_status):
     move_line = " -> ".join(sans)
-    reply_note = "The opponent's reply was FORCED (only legal move)." if reply_status == "forced" else "The opponent's reply was NOT forced."
-    return (
+    moves_formatted = "\n".join(f"{idx + 1}. {m}" for idx, m in enumerate(sans))
+    reply_note = (
+        "The opponent's reply was FORCED (only legal move)."
+        if reply_status == "forced"
+        else "The opponent's reply was NOT forced."
+    )
+    desc = (
         f"Did you spot this chess sacrifice before the reveal?\n\n"
-        f"Moves in this edit:\n"
-        f"1. {sans[0]}  |  2. {sans[1]}  |  3. {sans[2]}!!\n"
+        f"Moves in this edit:\n{moves_formatted}\n"
         f"Sequence: {move_line}\n"
         f"Reply status: {reply_note}\n\n"
         f"Puzzle from Lichess: https://lichess.org/training/{puzzle_id}\n\n"
         f"Song: {SONG_NAME}\n\n"
-        f"--- About Chess Terms ---\n"
         f"What is Chess?\n"
-        f"Chess is a classic two-player strategy board game played on an 8x8 checkered board. "
-        f"Each side commands 16 pieces—pawns, knights, bishops, rooks, a queen, and a king—with "
-        f"the goal of checkmating the opponent's king.\n\n"
-        f"What is a Brilliant Move (!!)?\n"
-        f"A brilliant move is a strong, often surprising move that usually involves a piece "
-        f"sacrifice to gain a decisive tactical advantage, launch a winning attack, or force checkmate.\n\n"
+        f"Chess is a two-player strategy board game on an 8x8 board where the goal is checkmate.\n\n"
+        f"What is a Brilliant Move?\n"
+        f"A strong, surprising move—often involving a sacrifice—that creates a decisive advantage.\n\n"
         f"What is a Sacrifice?\n"
-        f"A sacrifice in chess is intentionally giving up material (like a knight, bishop, rook, "
-        f"or queen) in exchange for something more valuable—such as checkmate, a huge attack, "
-        f"better piece activity, or winning back even more material later.\n\n"
-        f"#chess #chessedits #chessshorts #chesspuzzle #chesstactics #brilliantmove "
-        f"#sacrifice #chesssacrifice #lichess #chessedit #shorts #viral #boardgames "
-        f"#strategy #checkmate"
+        f"Intentionally giving up material for checkmate, a stronger attack, or a winning tactic.\n\n"
+        f"#chess #shorts #chesstactics #lichess"
     )
-
+    return desc.replace("<", "").replace(">", "")[:4900]
 
 def upload(puzzle_id, sans, reply_status):
     credentials = Credentials(
