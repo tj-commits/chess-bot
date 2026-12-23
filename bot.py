@@ -13,6 +13,31 @@ POOL, USED, VIDEO = "puzzles.csv", "used.txt", "edit.mp4"
 VALUE = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9, chess.KING: 100}
 ICONS = ("great", "best", "brilliant")   # 1. move, reply, 2. the sacrifice
 
+SONG_NAME = "MONTAGEM GUERREIREO (Super Slowed)"
+
+TITLES = [
+    "Did you see this sacrifice? #chess #shorts",
+    "Can you find the brilliant move? #chess #shorts",
+    "This sacrifice breaks the position! #chess #shorts",
+    "Would you play this sacrifice? #chess #shorts",
+    "Pure brilliance on the chessboard! #chess #shorts",
+    "Only 1% spot this sacrifice... #chess #shorts",
+    "A genius sacrifice you need to see #chess #shorts",
+    "He gave up EVERYTHING for this move #chess #shorts",
+    "The boldest sacrifice imaginable #chess #shorts",
+    "This chess move is pure art #chess #shorts",
+    "Did you catch the tactic? #chess #shorts",
+    "When a sacrifice changes everything #chess #shorts",
+    "Rate this sacrifice 1-10! #chess #shorts",
+    "A textbook brilliant move! #chess #shorts",
+    "Wait for the sacrifice... #chess #shorts",
+    "No way this move works! #chess #shorts",
+    "Insane chess sacrifice! #chess #shorts",
+    "Most players miss this sacrifice #chess #shorts",
+    "Check out this cold-blooded sacrifice #chess #shorts",
+    "Chess tactics at their finest #chess #shorts",
+]
+
 
 def _recapture_swing(board_after_move: chess.Board, sac_square: int) -> int:
     """
@@ -120,15 +145,12 @@ def pick(require_forced=False):
         make_pool()
     used = set(open(USED).read().split()) if os.path.exists(USED) else set()
     with open(POOL, newline="") as f:
-        candidates = []
-        for row in csv.reader(f):
-            if row[0] in used:
-                continue
-            status = row[3] if len(row) > 3 else None
-            if require_forced and status != "forced":
-                continue
-            candidates.append(row)
-        return random.choice(candidates or [row for row in csv.reader(f) if row[0] not in used])
+        rows = [row for row in csv.reader(f) if row[0] not in used]
+        candidates = [
+            row for row in rows
+            if not require_forced or (len(row) > 3 and row[3] == "forced")
+        ]
+        return random.choice(candidates or rows)
 
 
 def render(fen, sans, black):
@@ -169,18 +191,50 @@ def render(fen, sans, black):
     server.shutdown()
 
 
-def upload(puzzle_id):
+def build_description(puzzle_id, sans, reply_status):
+    move_line = " -> ".join(sans)
+    reply_note = "The opponent's reply was FORCED (only legal move)." if reply_status == "forced" else "The opponent's reply was NOT forced."
+    return (
+        f"Did you spot this chess sacrifice before the reveal?\n\n"
+        f"Moves in this edit:\n"
+        f"1. {sans[0]}  |  2. {sans[1]}  |  3. {sans[2]}!!\n"
+        f"Sequence: {move_line}\n"
+        f"Reply status: {reply_note}\n\n"
+        f"Puzzle from Lichess: https://lichess.org/training/{puzzle_id}\n\n"
+        f"Song: {SONG_NAME}\n\n"
+        f"--- About Chess Terms ---\n"
+        f"What is Chess?\n"
+        f"Chess is a classic two-player strategy board game played on an 8x8 checkered board. "
+        f"Each side commands 16 pieces—pawns, knights, bishops, rooks, a queen, and a king—with "
+        f"the goal of checkmating the opponent's king.\n\n"
+        f"What is a Brilliant Move (!!)?\n"
+        f"A brilliant move is a strong, often surprising move that usually involves a piece "
+        f"sacrifice to gain a decisive tactical advantage, launch a winning attack, or force checkmate.\n\n"
+        f"What is a Sacrifice?\n"
+        f"A sacrifice in chess is intentionally giving up material (like a knight, bishop, rook, "
+        f"or queen) in exchange for something more valuable—such as checkmate, a huge attack, "
+        f"better piece activity, or winning back even more material later.\n\n"
+        f"#chess #chessedits #chessshorts #chesspuzzle #chesstactics #brilliantmove "
+        f"#sacrifice #chesssacrifice #lichess #chessedit #shorts #viral #boardgames "
+        f"#strategy #checkmate"
+    )
+
+
+def upload(puzzle_id, sans, reply_status):
     credentials = Credentials(
         None, refresh_token=os.environ["YT_REFRESH_TOKEN"], client_id=os.environ["YT_CLIENT_ID"],
         client_secret=os.environ["YT_CLIENT_SECRET"], token_uri="https://oauth2.googleapis.com/token")
+    title = random.choice(TITLES)
+    description = build_description(puzzle_id, sans, reply_status)
     body = {
-        "snippet": {"title": "Did you see this sacrifice? #chess #shorts",
-                    "description": f"Puzzle from Lichess: https://lichess.org/training/{puzzle_id}",
+        "snippet": {"title": title,
+                    "description": description,
                     "categoryId": "20"},
         "status": {"privacyStatus": os.environ.get("PRIVACY", "private"), "selfDeclaredMadeForKids": False},
     }
     result = build("youtube", "v3", credentials=credentials).videos().insert(
         part="snippet,status", body=body, media_body=MediaFileUpload(VIDEO, resumable=True)).execute()
+    print("Title:", title)
     print("Uploaded: https://youtube.com/shorts/" + result["id"])
 
 
@@ -190,6 +244,6 @@ if __name__ == "__main__":
     start, sans, black, reply_status = parse(fen, moves)
     print("Puzzle", puzzle_id, sans, f"reply={reply_status}")
     render(start, sans, black)
-    upload(puzzle_id)
+    upload(puzzle_id, sans, reply_status)
     with open(USED, "a") as f:
         f.write(puzzle_id + "\n")
