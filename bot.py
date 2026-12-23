@@ -140,12 +140,15 @@ def make_pool(size=20000):
                         break
 
 
-def pick(require_forced=False):
+def pick(require_forced=False, tried=None):
     if not os.path.exists(POOL):
         make_pool()
     used = set(open(USED).read().split()) if os.path.exists(USED) else set()
+    tried = tried or set()
     with open(POOL, newline="") as f:
-        rows = [row for row in csv.reader(f) if row[0] not in used]
+        rows = [row for row in csv.reader(f) if row[0] not in used and row[0] not in tried]
+        if not rows:
+            return None
         candidates = [
             row for row in rows
             if not require_forced or (len(row) > 3 and row[3] == "forced")
@@ -216,6 +219,7 @@ def build_description(puzzle_id, sans, reply_status):
     )
     return desc.replace("<", "").replace(">", "")[:4900]
 
+
 def upload(puzzle_id, sans, reply_status):
     credentials = Credentials(
         None, refresh_token=os.environ["YT_REFRESH_TOKEN"], client_id=os.environ["YT_CLIENT_ID"],
@@ -235,9 +239,21 @@ def upload(puzzle_id, sans, reply_status):
 
 
 if __name__ == "__main__":
-    row = pick(require_forced=False)
-    puzzle_id, fen, moves = row[0], row[1], row[2]
-    start, sans, black, reply_status = parse(fen, moves)
+    tried = set()
+    parsed = None
+    puzzle_id = None
+
+    while parsed is None:
+        row = pick(require_forced=False, tried=tried)
+        if row is None:
+            make_pool()
+            tried.clear()
+            continue
+        puzzle_id, fen, moves = row[0], row[1], row[2]
+        tried.add(puzzle_id)
+        parsed = parse(fen, moves)
+
+    start, sans, black, reply_status = parsed
     print("Puzzle", puzzle_id, sans, f"reply={reply_status}")
     render(start, sans, black)
     upload(puzzle_id, sans, reply_status)
