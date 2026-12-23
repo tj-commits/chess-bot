@@ -1,4 +1,4 @@
-"""Pick a sacrifice puzzle, render the edit with chess-edit-creator.html, upload it to YouTube."""
+"""Pick a sacrefice puzzle, render the edit with chess-edit-creator.html, upload it to YouTube."""
 import base64, csv, functools, io, os, random, subprocess, threading, urllib.request
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
